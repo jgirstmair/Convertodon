@@ -69,8 +69,8 @@ Everything in the conversion is available via `omezarr_converter.py --help` (`--
 1. **Install Miniconda** from https://docs.conda.io/en/latest/miniconda.html. Accept the Anaconda terms of service if prompted (`conda tos accept ...`).
 2. **Create the environment:**
    ```bat
-   conda create -n bigstitcher python=3.11 -y
-   conda activate bigstitcher
+   conda create -n convertodon python=3.11 -y
+   conda activate convertodon
    ```
 3. **Install packages:**
    ```bat
@@ -86,7 +86,7 @@ Everything in the conversion is available via `omezarr_converter.py --help` (`--
 5. **(Optional) launcher `.bat`:**
    ```bat
    @echo off
-   call C:\ProgramData\miniconda3\Scripts\activate.bat bigstitcher
+   call C:\ProgramData\miniconda3\Scripts\activate.bat convertodon
    python "PATH\TO\Convertodon_gui.py"
    pause
    ```
@@ -94,7 +94,7 @@ Everything in the conversion is available via `omezarr_converter.py --help` (`--
 
 **Run:**
 ```bat
-conda activate bigstitcher
+conda activate convertodon
 python Convertodon_gui.py
 ```
 or headless:
