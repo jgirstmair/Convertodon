@@ -174,6 +174,18 @@ def _target_output_paths(target, output_dir, subfolder):
     return core.compute_output_paths(target, output_dir, subfolder)
 
 
+def _target_output_xmls(target, output_dir, subfolder):
+    """Every existing output XML for a target: the combined one, or -- if
+    it was converted with 'separate dataset per tile' -- every per-tile XML
+    listed in its .tiles.json manifest. Empty list if not converted yet."""
+    zarr_path, xml_path = _target_output_paths(target, output_dir, subfolder)
+    manifest = core.read_split_manifest(xml_path)
+    if manifest is not None:
+        _complete, outputs = manifest
+        return [x for z, x in outputs if z.exists() and x.exists()]
+    return [xml_path] if (zarr_path.exists() and xml_path.exists()) else []
+
+
 def _target_fingerprint(target):
     """(total_size, latest_mtime) across just the files belonging to one
     series -- not the whole folder, since other series (or files not yet
@@ -390,6 +402,54 @@ DEFAULT_QUIET_PERIOD_SECONDS = 60
 # Single-file input extensions this converter understands, glob patterns --
 # used everywhere the GUI searches a folder for files to add.
 INPUT_GLOB_PATTERNS = ("*.czi", "*.nd2", "*.tif", "*.tiff")
+
+
+def _is_companion_member_file(path):
+    """True for a TIFF that's one plane-file of an OME companion dataset
+    (it sits in a 'Position <N>...' folder -- or that folder's '_max'
+    projection sibling -- rather than being a standalone input) so plain
+    file discovery never queues it on its own. Those datasets are only ever
+    converted as a whole, via their experiment folder."""
+    parent = Path(path).parent
+    if not core._OME_POSITION_DIR_RE.match(parent.name):
+        return False
+    if parent.name.lower().endswith("_max"):
+        return True
+    try:
+        return core.find_ome_companion_file(parent) is not None
+    except (OSError, ValueError):
+        return True
+
+
+BIGSTITCHER_ROI_HELP = (
+    "On (the default): type the crop exactly as BigStitcher's bounding-box dialog shows it "
+    "(x/y/z min and max, e.g. 895 / 1,586 -- thousands separators are fine). BigStitcher uses "
+    "its own units: one X pixel of the dataset you opened, in every axis, so Z in particular "
+    "doesn't match slice numbers (with 0.145 um pixels and 0.2 um Z steps, 151 slices show up "
+    "as ~208). Each file's values are converted to its own source pixels/slices using its own "
+    "pixel size, so the same box works across files with different calibration. The max value "
+    "is treated as inclusive, like BigStitcher shows it.\n\n"
+    "\"Dataset was downsampled\": the XY downsampling of the dataset you read the box FROM in "
+    "BigStitcher (1 if it wasn't downsampled) -- not the downsampling of the conversion you're "
+    "about to run. Isotropic resampling needs no adjustment.\n\n"
+    "Assumes a single-tile dataset: for a stitched/tiled one, the box also contains each "
+    "tile's offset.\n\n"
+    "Off: values are the source file's own pixel/slice indices (end exclusive), as before.")
+
+
+def _parse_coord(text):
+    """Parses a crop coordinate as typed or copied from BigStitcher's
+    bounding-box dialog, which shows thousands separators ("1,586"). A comma
+    in the exact thousands pattern is dropped; any other comma is treated as
+    a decimal separator ("12,5" -> 12.5). Returns a float."""
+    t = str(text).strip().replace(" ", "").replace("\u202f", "").replace("\u00a0", "")
+    if re.fullmatch(r"-?\d{1,3}(,\d{3})+", t):
+        t = t.replace(",", "")
+    elif re.fullmatch(r"-?\d{1,3}(\.\d{3})+,\d+", t):
+        t = t.replace(".", "").replace(",", ".")
+    else:
+        t = t.replace(",", ".")
+    return float(t)
 
 
 _CONVERT_PROGRESS_RE = re.compile(r"\[(\d+)/(\d+)\]\s+(?:wrote|FAILED)\s+setup")
@@ -622,6 +682,7 @@ class App(tk.Tk):
         self.file_calibration = {}    # path -> (pixel_size_found, ambiguous_unit, vx, vy, vz)
         self.file_pixel_override = {}  # path -> (vx, vy, vz) manually set via "Set Pixel Size..."
         self.file_timepoints_override = {}  # path -> timepoints spec string, via "Set Timepoints..."
+        self.file_roi_override = {}  # path -> {'x': (s,e)|None, 'y': ..., 'z': ...}, via "Set Crop..."
         self.file_status_widgets = {}  # path -> (tk.StringVar, ttk.Label) for the "no pixel-size!" tag
         self.file_size = {}             # path -> total size in bytes (recursive for a Luxendo folder)
         self.file_size_widgets = {}     # path -> (tk.StringVar, ttk.Label) for the size shown on the right
@@ -795,6 +856,9 @@ class App(tk.Tk):
         self.set_timepoints_btn = ttk.Button(queue_btn_frame2, text="Set Timepoints for Ticked File(s)...",
                                               command=self._open_set_timepoints_dialog)
         self.set_timepoints_btn.pack(side='left', padx=4)
+        self.set_roi_btn = ttk.Button(queue_btn_frame2, text="Set Crop for Ticked File(s)...",
+                                       command=self._open_set_roi_dialog)
+        self.set_roi_btn.pack(side='left', padx=4)
 
         ttk.Separator(tab, orient='horizontal').grid(row=3, column=0, columnspan=3, sticky='ew', pady=10)
 
@@ -893,7 +957,28 @@ class App(tk.Tk):
                           "instead (same antialiasing approach as a custom XY factor).\n\n"
                           "Needs 'scipy' (pip install scipy).").pack(side='left', padx=(6, 0))
 
-        for _v in (self.downsample_preset_var, self.downsample_custom_var, self.isotropic_var):
+        split_frame = ttk.Frame(tab)
+        split_frame.grid(row=11, column=0, columnspan=3, sticky='w', **pad)
+        self.split_tiles_var = tk.BooleanVar(value=_saved_downsample.get("split_tiles", False))
+        ttk.Checkbutton(split_frame, text="Write each tile / position as a separate dataset",
+                        variable=self.split_tiles_var).pack(side='left')
+        self._help_button(split_frame,
+                          "Off (default): all tiles of a file/folder -- CZI scenes/mosaic tiles, "
+                          "ND2 stage positions, Luxendo stacks, OME companion 'Position N' "
+                          "folders -- go into ONE combined .ome.zarr/.xml, so BigStitcher can "
+                          "stitch them.\n\n"
+                          "On: every tile gets its OWN .ome.zarr/.xml, named "
+                          "<name>_<tile> (e.g. _pos1, _pos2 or _stack0, _tile3), next to where "
+                          "the combined output would have gone, plus a small <name>.tiles.json "
+                          "listing them. Each keeps its own physical stage position, but tiles "
+                          "can no longer be registered/fused against each other -- use this for "
+                          "independent positions (e.g. separate embryos), not for overlapping "
+                          "tiles meant to be stitched.\n\n"
+                          "Mastodon tracking (if enabled) then runs once per tile, each with its "
+                          "own .mastodon project.").pack(side='left', padx=(6, 0))
+
+        for _v in (self.downsample_preset_var, self.downsample_custom_var, self.isotropic_var,
+                   self.split_tiles_var):
             _v.trace_add("write", self._save_downsample_setting)
 
     def _save_downsample_setting(self, *_args):
@@ -902,6 +987,7 @@ class App(tk.Tk):
                 "preset": self.downsample_preset_var.get(),
                 "custom_factor": self.downsample_custom_var.get(),
                 "isotropic": self.isotropic_var.get(),
+                "split_tiles": self.split_tiles_var.get(),
             }
         else:
             self._app_settings.pop("downsample", None)
@@ -1168,6 +1254,7 @@ class App(tk.Tk):
         self.file_calibration.pop(path, None)
         self.file_pixel_override.pop(path, None)
         self.file_timepoints_override.pop(path, None)
+        self.file_roi_override.pop(path, None)
         self.file_status_widgets.pop(path, None)
         self.file_size.pop(path, None)
         self.file_size_widgets.pop(path, None)
@@ -1190,6 +1277,17 @@ class App(tk.Tk):
         self._log(f"Unticked all {len(self.input_queue)} file(s).")
 
     def _status_text_for(self, p):
+        base = self._pixel_status_text_for(p)
+        roi = self.file_roi_override.get(p)
+        if roi:
+            parts = [f"{ax.upper()} {r[0]:g}-{r[1]:g}" for ax, r in (('x', roi['x']), ('y', roi['y']),
+                                                                        ('z', roi['z'])) if r]
+            crop_note = ("crop (BigStitcher): " if roi.get("units") == "bigstitcher"
+                         else "crop: ") + ", ".join(parts)
+            return f"{base}  [{crop_note}]" if base else crop_note
+        return base
+
+    def _pixel_status_text_for(self, p):
         if p in self.file_pixel_override:
             return ""  # manually set -- any earlier "check pixel size" tag disappears
         calib = self.file_calibration.get(p)
@@ -1215,7 +1313,7 @@ class App(tk.Tk):
         status_var.set(text)
         if text.startswith("check pixel size"):
             status_lbl.configure(foreground="#c0392b")
-        elif text == "checking pixel size ...":
+        elif text.startswith("checking pixel size ..."):
             status_lbl.configure(foreground="#888888")
         else:
             status_lbl.configure(foreground="#2e7d32")
@@ -1285,8 +1383,10 @@ class App(tk.Tk):
                 if core._looks_like_luxendo_dir(target) or core._LUX_STACK_DIR_RE.match(target.name):
                     raw_dir = core.find_luxendo_raw_dir(target)
                     info, _setups = core.inspect_luxendo(raw_dir)
+                elif core._looks_like_ome_companion_dir(target):
+                    info, _runs = core.inspect_ome_companion(target)
                 else:
-                    err = "not a recognized Luxendo dataset"
+                    err = "not a recognized Luxendo or OME companion dataset"
             elif target.suffix.lower() == ".czi":
                 czi = core.open_czi(target)
                 info = core.inspect_czi(czi)
@@ -1450,6 +1550,107 @@ class App(tk.Tk):
         ttk.Button(btn_row, text="Apply", command=apply).pack(side='left', padx=4)
         ttk.Button(btn_row, text="Cancel", command=dlg.destroy).pack(side='left', padx=4)
 
+    def _open_set_roi_dialog(self):
+        """Per-file spatial crop (ROI), same pattern as the timepoints
+        dialog: overrides the shared "Spatial ROI" on the Calibration & ROI
+        tab for just the ticked file(s), so different files in one batch can
+        each get their own crop. Coordinates are in each file's own source
+        pixels/slices (before downsampling/isotropic resampling), end
+        exclusive; an end beyond a file's size is trimmed to it."""
+        ticked = self._ticked_inputs()
+        if not ticked:
+            self._log_popup("No files ticked", "Tick at least one file in the list first.", kind='error')
+            return
+        dlg = tk.Toplevel(self)
+        dlg.title("Set crop (spatial ROI)")
+        dlg.resizable(False, False)
+        dlg.transient(self)
+        pad = {'padx': 6, 'pady': 4}
+
+        if len(ticked) == 1:
+            ttk.Label(dlg, text=f"Applying to: {_decode_queue_entry(ticked[0]).name}").grid(
+                row=0, column=0, columnspan=4, sticky='w', **pad)
+        else:
+            ttk.Label(dlg, text=f"Applying to {len(ticked)} ticked files.").grid(
+                row=0, column=0, columnspan=4, sticky='w', **pad)
+        ttk.Label(dlg, text="Leave an axis blank for its full range. This replaces the shared "
+                             "Spatial ROI\n(Calibration & ROI tab) for these files.",
+                  foreground="#555", justify='left').grid(row=1, column=0, columnspan=4,
+                                                          sticky='w', **pad)
+
+        cur = self.file_roi_override.get(ticked[0]) if len(ticked) == 1 else None
+        units_frame = ttk.Frame(dlg)
+        units_frame.grid(row=5, column=0, columnspan=4, sticky='w', **pad)
+        bs_var = tk.BooleanVar(value=(cur.get("units", "pixels") == "bigstitcher") if cur
+                                else True)
+        ttk.Checkbutton(units_frame, text="Values are BigStitcher bounding-box coordinates",
+                        variable=bs_var).pack(side='left')
+        ttk.Label(units_frame, text="  dataset was downsampled:").pack(side='left')
+        ds_var = tk.StringVar(value=f"{cur.get('bs_ds', 1.0):g}" if cur
+                               else self.roi_bs_ds_var.get() or "1")
+        ttk.Entry(units_frame, textvariable=ds_var, width=5).pack(side='left')
+        ttk.Label(units_frame, text="x").pack(side='left')
+        self._help_button(units_frame, BIGSTITCHER_ROI_HELP).pack(side='left', padx=(6, 0))
+        vars_ = {}
+        for i, ax in enumerate(('x', 'y', 'z')):
+            sv, ev = tk.StringVar(), tk.StringVar()
+            if cur and cur.get(ax):
+                sv.set(f"{cur[ax][0]:g}")
+                ev.set(f"{cur[ax][1]:g}")
+            vars_[ax] = (sv, ev)
+            ttk.Label(dlg, text=f"{ax.upper()} range:").grid(row=2 + i, column=0, sticky='e', **pad)
+            ttk.Entry(dlg, textvariable=sv, width=10).grid(row=2 + i, column=1, **pad)
+            ttk.Label(dlg, text="to").grid(row=2 + i, column=2)
+            ttk.Entry(dlg, textvariable=ev, width=10).grid(row=2 + i, column=3, **pad)
+
+        def apply():
+            roi = {}
+            try:
+                for ax, (sv, ev) in vars_.items():
+                    s_, e_ = sv.get().strip(), ev.get().strip()
+                    if not s_ and not e_:
+                        roi[ax] = None
+                        continue
+                    if not s_ or not e_:
+                        raise ValueError(f"{ax.upper()} range: fill in both start and end, "
+                                         f"or leave both blank")
+                    s_i, e_i = _parse_coord(s_), _parse_coord(e_)
+                    if not bs_var.get():
+                        s_i, e_i = int(s_i), int(e_i)
+                    if s_i < 0 or e_i <= s_i:
+                        raise ValueError(f"{ax.upper()} range: need 0 <= min < max")
+                    roi[ax] = (s_i, e_i)
+                ds = _parse_coord(ds_var.get() or "1")
+                if ds < 1:
+                    raise ValueError("\"Dataset was downsampled\" must be 1 or more")
+            except ValueError as exc:
+                self._log_popup("Invalid crop", str(exc), kind='error')
+                return
+            has_crop = any(roi[ax] for ax in ('x', 'y', 'z'))
+            roi["units"] = "bigstitcher" if bs_var.get() else "pixels"
+            roi["bs_ds"] = ds
+            for p in ticked:
+                if has_crop:
+                    self.file_roi_override[p] = dict(roi)
+                else:
+                    self.file_roi_override.pop(p, None)
+                self._update_row_status(p)
+            if has_crop:
+                unit_note = (f" (BigStitcher coordinates, dataset downsampled {ds:g}x)"
+                             if bs_var.get() else " (source pixels)")
+                self._log(f"Set crop for {len(ticked)} file(s): "
+                          + ", ".join(f"{ax.upper()} {roi[ax][0]:g}-{roi[ax][1]:g}"
+                                      for ax in ('x', 'y', 'z') if roi[ax]) + unit_note)
+            else:
+                self._log(f"Cleared the per-file crop for {len(ticked)} file(s) "
+                          f"(back to the shared Spatial ROI).")
+            dlg.destroy()
+
+        btn_row = ttk.Frame(dlg)
+        btn_row.grid(row=6, column=0, columnspan=4, sticky='e', **pad)
+        ttk.Button(btn_row, text="Apply", command=apply).pack(side='left', padx=4)
+        ttk.Button(btn_row, text="Cancel", command=dlg.destroy).pack(side='left', padx=4)
+
     def _detect_luxendo_sessions_in(self, folder):
         """Returns a list of Luxendo session folder(s) found at or under
         `folder`: [folder] if it (or its 'raw' subfolder) directly is one, or
@@ -1519,8 +1720,9 @@ class App(tk.Tk):
         one dialog, so click this again to add sessions/folders that live
         in unrelated locations."""
         folder = filedialog.askdirectory(
-            title="Select a folder: a Luxendo session/raw folder, a folder of numbered-ND2-"
-                  "series files, or a folder of .czi/.nd2/.tif/.tiff files")
+            title="Select a folder: a Luxendo session/raw folder, an OME companion experiment "
+                  "folder ('Position N...' subfolders), a folder of numbered-ND2-series files, "
+                  "or a folder of .czi/.nd2/.tif/.tiff files")
         if not folder:
             return
         folder = Path(folder)
@@ -1530,6 +1732,21 @@ class App(tk.Tk):
             self._add_paths_to_queue(sessions)
             if len(sessions) > 1:
                 self._log_popup("Multiple Luxendo sessions found", f"Found and added {len(sessions)} Luxendo session(s) under '{folder}'.", kind='info')
+            return
+
+        # OME companion datasets: an experiment folder whose 'Position <N>...'
+        # subfolders each hold a .ome companion file + per-timepoint TIFFs.
+        # Added as ONE entry per experiment (positions are its tiles) -- and
+        # checked before the plain-TIFF globbing below, which would otherwise
+        # add every single t0001_561.tif as its own broken one-timepoint input.
+        companion_datasets = core.find_ome_companion_datasets(
+            folder, max_depth=8 if self.search_all_subfolders_var.get() else 3)
+        if companion_datasets:
+            self._add_paths_to_queue(companion_datasets)
+            if len(companion_datasets) > 1:
+                self._log_popup("Multiple OME companion datasets found",
+                                f"Found and added {len(companion_datasets)} OME companion dataset(s) "
+                                f"under '{folder}'.", kind='info')
             return
 
         nd2_series_entries = self._detect_nd2_series_in(folder, deep=self.search_all_subfolders_var.get())
@@ -1616,7 +1833,7 @@ class App(tk.Tk):
         for sub in sorted(p for p in folder.iterdir() if p.is_dir()):
             for pat in INPUT_GLOB_PATTERNS:
                 found += list(sub.glob(pat))
-        return sorted(set(found))
+        return sorted(p for p in set(found) if not _is_companion_member_file(p))
 
     @staticmethod
     def _all_subfolder_candidates(folder):
@@ -1624,7 +1841,7 @@ class App(tk.Tk):
         found = []
         for pat in INPUT_GLOB_PATTERNS:
             found += list(folder.rglob(pat))
-        return sorted(set(found))
+        return sorted(p for p in set(found) if not _is_companion_member_file(p))
 
     def _remove_selected_inputs(self):
         """Removes every ticked file/folder from the queue (renamed from
@@ -1641,6 +1858,7 @@ class App(tk.Tk):
             self.file_calibration.pop(p, None)
             self.file_pixel_override.pop(p, None)
             self.file_timepoints_override.pop(p, None)
+            self.file_roi_override.pop(p, None)
             self.file_status_widgets.pop(p, None)
             self.file_size.pop(p, None)
             self.file_size_widgets.pop(p, None)
@@ -1657,6 +1875,7 @@ class App(tk.Tk):
         self.file_calibration.clear()
         self.file_pixel_override.clear()
         self.file_timepoints_override.clear()
+        self.file_roi_override.clear()
         self.file_status_widgets.clear()
         self.file_size.clear()
         self.file_size_widgets.clear()
@@ -1767,7 +1986,7 @@ class App(tk.Tk):
 
         ttk.Separator(tab, orient='horizontal').grid(row=18, column=0, columnspan=6, sticky='ew', pady=10)
         ttk.Label(tab, text="Spatial ROI -- crop the dataset before resaving. Leave both "
-                             "start/end blank for the full range (end is exclusive).").grid(
+                             "start/end blank for the full range.").grid(
             row=19, column=0, columnspan=6, sticky='w', **pad)
 
         self.x_start_var, self.x_end_var = tk.StringVar(), tk.StringVar()
@@ -1783,6 +2002,32 @@ class App(tk.Tk):
         roi_row("X range:", 20, self.x_start_var, self.x_end_var)
         roi_row("Y range:", 21, self.y_start_var, self.y_end_var)
         roi_row("Z range:", 22, self.z_start_var, self.z_end_var)
+
+        _saved_roi_units = self._app_settings.get("roi_units", {})
+        roi_units_frame = ttk.Frame(tab)
+        roi_units_frame.grid(row=23, column=0, columnspan=6, sticky='w', **pad)
+        self.roi_bigstitcher_var = tk.BooleanVar(value=_saved_roi_units.get("bigstitcher", True))
+        ttk.Checkbutton(roi_units_frame, text="Values are BigStitcher bounding-box coordinates",
+                        variable=self.roi_bigstitcher_var).pack(side='left')
+        ttk.Label(roi_units_frame, text="  dataset was downsampled:").pack(side='left')
+        self.roi_bs_ds_var = tk.StringVar(value=_saved_roi_units.get("downsample", "1"))
+        ttk.Entry(roi_units_frame, textvariable=self.roi_bs_ds_var, width=5).pack(side='left')
+        ttk.Label(roi_units_frame, text="x").pack(side='left')
+        self._help_button(roi_units_frame, BIGSTITCHER_ROI_HELP).pack(side='left', padx=(6, 0))
+        for _v in (self.roi_bigstitcher_var, self.roi_bs_ds_var):
+            _v.trace_add("write", self._save_roi_units_setting)
+
+    def _save_roi_units_setting(self, *_args):
+        self._app_settings["roi_units"] = {"bigstitcher": self.roi_bigstitcher_var.get(),
+                                            "downsample": self.roi_bs_ds_var.get()}
+        _save_app_settings(self._app_settings)
+
+    def _shared_roi_downsample(self):
+        try:
+            f = _parse_coord(self.roi_bs_ds_var.get() or "1")
+            return f if f >= 1 else 1.0
+        except ValueError:
+            return 1.0
 
     def _build_advanced_tab(self, tab, pad):
         _saved_advanced = self._app_settings.get("advanced_settings", {})
@@ -2852,13 +3097,13 @@ class App(tk.Tk):
         for entry in ticked:
             target = _decode_queue_entry(entry)
             try:
-                zarr_path, xml_path = _target_output_paths(target, output_dir, subfolder)
+                found_xmls = _target_output_xmls(target, output_dir, subfolder)
             except Exception:
                 self._log(f"Mastodon (run all): couldn't resolve the output path for "
                           f"{_decode_queue_entry(entry).name}:\n" + traceback.format_exc())
                 continue
-            if zarr_path.exists() and xml_path.exists():
-                xml_paths.append(xml_path)
+            if found_xmls:
+                xml_paths.extend(found_xmls)
             else:
                 skipped_not_converted += 1
         if not xml_paths:
@@ -4451,7 +4696,11 @@ class App(tk.Tk):
                 raw_dir = core.find_luxendo_raw_dir(target)
                 info, _setups = core.inspect_luxendo(raw_dir)
                 return info
-            raise ValueError(f"'{target}' is a folder but doesn't look like a Luxendo dataset or a "
+            if core._looks_like_ome_companion_dir(target):
+                info, _runs = core.inspect_ome_companion(target)
+                return info
+            raise ValueError(f"'{target}' is a folder but doesn't look like a Luxendo dataset, an "
+                              f"OME companion dataset ('Position <N>...' folders with a .ome file), or a "
                               f"numbered-ND2-series folder (files named "
                               f"Time#####_<series>[_Seq####].nd2).")
         elif target.suffix.lower() == ".czi":
@@ -4826,7 +5075,9 @@ class App(tk.Tk):
                 return None
             if not s or not e:
                 raise ValueError(f"{name}: fill in both start and end, or leave both blank")
-            return [int(s), int(e)]
+            if self.roi_bigstitcher_var.get():
+                return [_parse_coord(s), _parse_coord(e)]
+            return [int(_parse_coord(s)), int(_parse_coord(e))]
 
         try:
             px = (opt_float(self.px_x_var), opt_float(self.px_y_var), opt_float(self.px_z_var))
@@ -4854,10 +5105,13 @@ class App(tk.Tk):
                 x_range_arg=opt_range(self.x_start_var, self.x_end_var, "X range"),
                 y_range_arg=opt_range(self.y_start_var, self.y_end_var, "Y range"),
                 z_range_arg=opt_range(self.z_start_var, self.z_end_var, "Z range"),
+                roi_units="bigstitcher" if self.roi_bigstitcher_var.get() else "pixels",
+                roi_bigstitcher_downsample=self._shared_roi_downsample(),
                 workers=opt_int(self.workers_var, 1),
                 xml_only=self.xml_only_var.get(),
                 downsample_xy_factor=downsample_xy_factor,
                 isotropic=self.isotropic_var.get(),
+                split_tiles=self.split_tiles_var.get(),
                 nd2_completion_marker=self.nd2_completion_marker_var.get(),
                 interactive=False,   # the GUI is the confirmation step; never block on stdin
             )
@@ -4916,6 +5170,17 @@ class App(tk.Tk):
         timepoints_override = self.file_timepoints_override.get(path_str)
         if timepoints_override is not None:
             kw['timepoints_spec'] = timepoints_override
+        roi_override = self.file_roi_override.get(path_str)
+        if roi_override is not None:
+            # A per-file crop replaces the shared Spatial ROI completely for
+            # this file -- an axis left blank in the per-file dialog means
+            # "full range" here, not "fall back to the shared setting", so
+            # what the dialog shows is exactly what this file gets.
+            for ax in ('x', 'y', 'z'):
+                r = roi_override.get(ax)
+                kw[f'{ax}_range_arg'] = list(r) if r else None
+            kw['roi_units'] = roi_override.get('units', 'pixels')
+            kw['roi_bigstitcher_downsample'] = roi_override.get('bs_ds', 1.0)
         return kw
 
     def _run_batch_thread(self, path_strs, per_file_kwargs, total_workers, mastodon_settings):
@@ -4946,12 +5211,11 @@ class App(tk.Tk):
                     try:
                         fkw = dict(per_file_kwargs[path_str])
                         fkw['append_mode'] = _auto_append_mode(target)
-                        _target_convert(target, stop_event=self.convert_stop_event, **fkw)
+                        _res = _target_convert(target, stop_event=self.convert_stop_event, **fkw)
                         self._log(f"=== Finished {target.name} ({i}/{total}) ===")
                         self.after(0, lambda p=path_str: self._mark_file_finished(p))
-                        _xml_path = _target_output_paths(
-                            target, fkw.get('output_dir'), fkw.get('subfolder', True))[1]
-                        self._track_with_mastodon(_xml_path, mastodon_settings)
+                        for _zp, _xml_path in getattr(_res, 'outputs', [tuple(_res)]):
+                            self._track_with_mastodon(_xml_path, mastodon_settings)
                     except Exception:
                         self._log(f"ERROR converting {target.name}:\n" + traceback.format_exc())
                     finally:
@@ -4978,12 +5242,11 @@ class App(tk.Tk):
                         file_kwargs = dict(per_file_kwargs[path_str])
                         file_kwargs['workers'] = per_file_workers
                         file_kwargs['append_mode'] = _auto_append_mode(target)
-                        _target_convert(target, stop_event=self.convert_stop_event, **file_kwargs)
+                        _res = _target_convert(target, stop_event=self.convert_stop_event, **file_kwargs)
                         self._log(f"=== Finished {target.name} ===")
                         self.after(0, lambda p=path_str: self._mark_file_finished(p))
-                        _xml_path = _target_output_paths(
-                            target, file_kwargs.get('output_dir'), file_kwargs.get('subfolder', True))[1]
-                        self._track_with_mastodon(_xml_path, mastodon_settings)
+                        for _zp, _xml_path in getattr(_res, 'outputs', [tuple(_res)]):
+                            self._track_with_mastodon(_xml_path, mastodon_settings)
                     except Exception:
                         self._log(f"ERROR converting {target.name}:\n" + traceback.format_exc())
                     finally:
@@ -5289,7 +5552,8 @@ class App(tk.Tk):
                              if p not in nd2_series_files)
         candidates += sorted(
             p for p in folder.iterdir()
-            if p.is_dir() and (core._looks_like_luxendo_dir(p) or core._LUX_STACK_DIR_RE.match(p.name)))
+            if p.is_dir() and (core._looks_like_luxendo_dir(p) or core._LUX_STACK_DIR_RE.match(p.name)
+                               or core._looks_like_ome_companion_dir(p)))
         seen_this_scan = set()
         for path in candidates:
             if self.watch_stop_event.is_set():
@@ -5302,7 +5566,8 @@ class App(tk.Tk):
                     continue  # already converting from an earlier scan -- don't resubmit
             _, xml_path = core.compute_output_paths(
                 path, kwargs.get('output_dir'), kwargs.get('subfolder', True))
-            if xml_path.exists():
+            split = core.read_split_manifest(xml_path)
+            if xml_path.exists() or (split is not None and split[0]):
                 self.processed_files.add(path)   # resaved in an earlier run of this tool
                 continue
             try:
@@ -5403,7 +5668,7 @@ class App(tk.Tk):
         per-file body that used to be inline in _scan_and_process. Moved out
         so multiple of these can be in flight at once (see _watch_loop)."""
         try:
-            core.convert(path, stop_event=self.watch_stop_event, **kwargs)
+            _res = core.convert(path, stop_event=self.watch_stop_event, **kwargs)
             if self.watch_stop_event.is_set():
                 # stopped mid-conversion -- the output is incomplete. Remove
                 # it so this file gets a full, clean retry the next time
@@ -5411,22 +5676,25 @@ class App(tk.Tk):
                 # just because its XML happens to exist.
                 zarr_path, xml_path = core.compute_output_paths(
                     path, kwargs.get('output_dir'), kwargs.get('subfolder', True))
-                shutil.rmtree(zarr_path, ignore_errors=True)
-                xml_path.unlink(missing_ok=True)
+                split = core.read_split_manifest(xml_path)
+                for _z, _x in (split[1] if split else [(zarr_path, xml_path)]):
+                    shutil.rmtree(_z, ignore_errors=True)
+                    _x.unlink(missing_ok=True)
+                core.split_manifest_path(xml_path).unlink(missing_ok=True)
                 self._log(f"{path.name}: stopped partway through -- removed the "
                           f"partial output so it gets a full retry next time.")
             else:
                 self.processed_files.add(path)
                 self.last_seen_sizes.pop(path, None)
                 self._log(f"=== Finished {path.name} ===")
-                _xml_path = core.compute_output_paths(
-                    path, kwargs.get('output_dir'), kwargs.get('subfolder', True))[1]
                 # Submitted to the dedicated tracking executor rather than
                 # awaited here -- see _watch_loop for why: a slow/hung
                 # tracking pass must not hold this conversion's inflight
-                # slot open.
-                self._submit_tracking(tracking_executor, tracking_inflight, tracking_inflight_lock,
-                                       _xml_path, mastodon_settings)
+                # slot open. One submission per output (several when tiles
+                # were written as separate datasets).
+                for _zp, _xml_path in _res.outputs:
+                    self._submit_tracking(tracking_executor, tracking_inflight, tracking_inflight_lock,
+                                           _xml_path, mastodon_settings)
         except Exception:
             self._log(f"ERROR converting {path.name}:\n" + traceback.format_exc())
         finally:
@@ -5457,7 +5725,8 @@ class App(tk.Tk):
         regular one-shot 'Automatically resave new files' behaviour."""
         candidates = sorted(
             p for p in folder.iterdir()
-            if p.is_dir() and (core._looks_like_luxendo_dir(p) or core._LUX_STACK_DIR_RE.match(p.name)))
+            if p.is_dir() and (core._looks_like_luxendo_dir(p) or core._LUX_STACK_DIR_RE.match(p.name)
+                               or core._looks_like_ome_companion_dir(p)))
         candidates += _find_nd2_series_targets(folder)
         for path in candidates:
             if self.watch_stop_event.is_set():
@@ -5496,7 +5765,7 @@ class App(tk.Tk):
             kw = dict(kwargs)
             kw['append_mode'] = True  # always forced here regardless of the
                                        # manual "Append mode" checkbox's value
-            _target_convert(path, stop_event=self.watch_stop_event, **kw)
+            _res = _target_convert(path, stop_event=self.watch_stop_event, **kw)
             if self.watch_stop_event.is_set():
                 # Unlike one-shot mode, nothing gets deleted here: append
                 # mode never overwrites what's already on disk, so a
@@ -5506,13 +5775,12 @@ class App(tk.Tk):
                           f"timepoints are untouched and will resume from there next time.")
             else:
                 self._log(f"=== {path.name}: up to date (live-append) ===")
-                _xml_path = _target_output_paths(
-                    path, kwargs.get('output_dir'), kwargs.get('subfolder', True))[1]
                 # See _watch_loop: tracking runs on its own executor so a
                 # slow/hung pass can't hold this target's inflight slot open
                 # and block it from being rescanned/re-converted next time.
-                self._submit_tracking(tracking_executor, tracking_inflight, tracking_inflight_lock,
-                                       _xml_path, mastodon_settings)
+                for _zp, _xml_path in _res.outputs:
+                    self._submit_tracking(tracking_executor, tracking_inflight, tracking_inflight_lock,
+                                           _xml_path, mastodon_settings)
         except Exception:
             self._log(f"ERROR converting {path.name}:\n" + traceback.format_exc())
         finally:

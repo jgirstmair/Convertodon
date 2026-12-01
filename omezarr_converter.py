@@ -18,6 +18,13 @@ Supports:
     Axis order is auto-detected from the TIFF metadata when possible; if the
     file has no axis metadata (a "naked" TIFF), pass --order / --channels /
     --slices / --frames yourself.
+  - OME companion datasets (one plain TIFF per timepoint/channel, described
+    by an OME-XML '.ome' companion file -- e.g. 'Position 1_Settings 1/
+    t0001_561.tif, t0001_488.tif, ... + <name>.ome'): point it at the
+    experiment folder holding the 'Position <N>...' folders (every position
+    becomes one tile of the same dataset) or at a single Position folder.
+    Sizes, pixel size, channels and the exact file/IFD of every plane come
+    from the companion file; '..._max' projection folders are ignored.
   - Luxendo (TruLive3D / InVi SPIM / MuVi SPIM) raw HDF5: point it at the
     session folder (or its 'raw' subfolder, or one stack subfolder inside
     'raw'). Each 'stack_<S>-..._channel_<C>-..._obj_<obj>/Cam_<camera>_NNNNN.
@@ -883,6 +890,415 @@ def _numbered_nd2_available_timepoints(time_indices, marker_dir=None, marker_dig
     return n_t, missing
 
 
+# --------------------------------------------------------------------------
+# OME-XML companion datasets -- a folder of plain per-(timepoint, channel)
+# TIFF files described by one OME-XML ".ome"/".companion.ome" sidecar file,
+# the standard Bio-Formats "companion file" convention. Layout on disk:
+#
+#   <experiment>/                      e.g. 20260922_..._CAAX-mCherry_Embryos
+#     Position 1_Settings 1/
+#       <something>.ome                (the companion file -- name may vary)
+#       t0001_561.tif  t0001_488.tif ...
+#       t0002_561.tif  t0002_488.tif ...
+#     Position 1_Settings 1_max/       (maximum projections -- ignored)
+#     Position 2_Settings 1/
+#       ...
+#
+# Every "Position <N>..." folder is one spatial TILE of the same dataset (a
+# multi-position acquisition), so an experiment folder becomes ONE output
+# with n_tiles = number of positions, exactly like a CZI mosaic/multi-scene
+# file. A single "Position <N>..." folder can also be given directly, in
+# which case just that one position is converted (n_tiles = 1).
+#
+# Everything about the dataset is read from the companion file itself --
+# sizes, dtype, pixel size, channel names/order, and, crucially, the exact
+# file + IFD every (Z, C, T) plane lives in (its <TiffData> blocks) -- so the
+# per-file naming convention ("t0001_<channel>.tif") is never parsed or
+# assumed anywhere; it only has to match what the companion file says.
+# --------------------------------------------------------------------------
+_OME_POSITION_DIR_RE = re.compile(r'^Position (\d+)(?:$|[_ ].*$)', re.IGNORECASE)
+
+# PhysicalSize*Unit -> factor to micrometers. OME's own default unit (when
+# the attribute is absent) is micrometers.
+_OME_UNIT_TO_UM = {
+    "\u00b5m": 1.0, "\u03bcm": 1.0, "um": 1.0, "micron": 1.0, "micrometer": 1.0,
+    "nm": 1e-3, "\u00c5": 1e-4, "mm": 1e3, "cm": 1e4, "m": 1e6,
+}
+
+_OME_TYPE_TO_DTYPE = {
+    "int8": "int8", "int16": "int16", "int32": "int32",
+    "uint8": "uint8", "uint16": "uint16", "uint32": "uint32",
+    "float": "float32", "double": "float64", "bit": "uint8",
+}
+
+
+def _is_ome_position_dir(path):
+    """True for a 'Position <N>...' folder that isn't a '..._max' (maximum
+    projection) folder."""
+    path = Path(path)
+    return (path.is_dir() and bool(_OME_POSITION_DIR_RE.match(path.name))
+            and not path.name.lower().endswith("_max"))
+
+
+def find_ome_companion_file(folder):
+    """The one OME-XML companion file ('*.companion.ome' or '*.ome' -- NOT
+    '*.ome.tif') directly inside `folder`, or None if there isn't one.
+    Raises ValueError if there are several and none is unambiguously the
+    companion (a '*.companion.ome' is preferred over a plain '*.ome')."""
+    folder = Path(folder)
+    if not folder.is_dir():
+        return None
+    candidates = [p for p in folder.iterdir()
+                  if p.is_file() and p.name.lower().endswith(".ome")]
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
+    preferred = [p for p in candidates if p.name.lower().endswith(".companion.ome")]
+    if len(preferred) == 1:
+        return preferred[0]
+    raise ValueError(f"'{folder}' contains {len(candidates)} OME companion files "
+                     f"({', '.join(sorted(p.name for p in candidates))}) -- expected exactly one.")
+
+
+def _ome_position_dirs(experiment_dir):
+    """Position folders directly inside `experiment_dir`, sorted by their
+    numeric position index (so 'Position 10' comes after 'Position 9', not
+    after 'Position 1')."""
+    experiment_dir = Path(experiment_dir)
+    if not experiment_dir.is_dir():
+        return []
+    dirs = [p for p in experiment_dir.iterdir() if _is_ome_position_dir(p)]
+    return sorted(dirs, key=lambda p: (int(_OME_POSITION_DIR_RE.match(p.name).group(1)), p.name))
+
+
+def _looks_like_ome_companion_dir(path):
+    """True if `path` is either an experiment folder (directly containing at
+    least one 'Position <N>...' folder with a companion .ome file), or a
+    single such Position folder itself."""
+    path = Path(path)
+    if not path.is_dir():
+        return False
+    try:
+        if _is_ome_position_dir(path) and find_ome_companion_file(path):
+            return True
+        return any(find_ome_companion_file(p) for p in _ome_position_dirs(path))
+    except (OSError, ValueError):
+        # ValueError: several .ome files in one Position folder -- still
+        # clearly this kind of dataset; convert() reports it properly.
+        return True
+
+
+def find_ome_companion_datasets(folder, max_depth=3):
+    """Experiment folders (see _looks_like_ome_companion_dir) at or up to
+    `max_depth` levels below `folder` -- used by the GUI's Add Folder /
+    watch-folder discovery. A folder that matches is returned as-is and not
+    searched further (its Position folders are its tiles, not separate
+    datasets)."""
+    folder = Path(folder)
+    found = []
+
+    def _walk(d, depth):
+        if _looks_like_ome_companion_dir(d):
+            found.append(d)
+            return
+        if depth >= max_depth:
+            return
+        try:
+            subs = sorted(p for p in d.iterdir() if p.is_dir())
+        except OSError:
+            return
+        for sub in subs:
+            _walk(sub, depth + 1)
+
+    _walk(folder, 0)
+    return found
+
+
+def _parse_ome_companion(companion_path):
+    """Parse one OME-XML companion file. Returns a dict with sizes, dtype,
+    voxel size (um), channel names, and `runs`: {(t, c): [(file_path_str,
+    first_ifd, z_start, n_planes), ...]} -- every (timepoint, channel)'s Z
+    planes as contiguous runs of consecutive IFDs in one file (normally a
+    single run: one file holding that timepoint/channel's whole Z stack).
+
+    Plane -> (z, c, t) mapping follows the OME spec exactly: planes inside a
+    <TiffData> block are consecutive in the image's own DimensionOrder,
+    starting at (FirstZ, FirstC, FirstT) -- so this doesn't assume "one
+    file per (t, c)", it just happens to produce that for the layout seen
+    so far."""
+    companion_path = Path(companion_path)
+    root = ET.parse(companion_path).getroot()
+
+    def local(tag):
+        return tag.rsplit('}', 1)[-1]
+
+    images = [el for el in root.iter() if local(el.tag) == "Image"]
+    if len(images) != 1:
+        raise ValueError(f"{companion_path.name}: expected exactly one <Image>, found {len(images)}")
+    pixels = next((el for el in images[0] if local(el.tag) == "Pixels"), None)
+    if pixels is None:
+        raise ValueError(f"{companion_path.name}: <Image> has no <Pixels>")
+    a = pixels.attrib
+
+    size = {ax: int(a.get(f"Size{ax}", 1)) for ax in "XYZCT"}
+    dim_order = a.get("DimensionOrder", "XYZCT").upper()
+    if not dim_order.startswith("XY") or sorted(dim_order[2:]) != ["C", "T", "Z"]:
+        raise ValueError(f"{companion_path.name}: unsupported DimensionOrder '{dim_order}'")
+    plane_order = dim_order[2:]  # e.g. "ZCT": Z varies fastest
+
+    ome_type = a.get("Type", "uint16").lower()
+    if ome_type not in _OME_TYPE_TO_DTYPE:
+        raise ValueError(f"{companion_path.name}: unsupported pixel Type '{ome_type}'")
+    dtype = np.dtype(_OME_TYPE_TO_DTYPE[ome_type])
+
+    voxel = []
+    pixel_size_found = True
+    ambiguous_unit = False
+    for ax in "XYZ":
+        raw = a.get(f"PhysicalSize{ax}")
+        if raw is None:
+            pixel_size_found = False
+            voxel.append(1.0)
+            continue
+        unit = a.get(f"PhysicalSize{ax}Unit", "\u00b5m")
+        factor = _OME_UNIT_TO_UM.get(unit, _OME_UNIT_TO_UM.get(unit.lower()))
+        if factor is None:
+            raise ValueError(f"{companion_path.name}: unknown PhysicalSize{ax}Unit '{unit}'")
+        if factor != 1.0:
+            ambiguous_unit = True
+        voxel.append(float(raw) * factor)
+
+    channel_names = [el.attrib.get("Name") or f"channel{i}"
+                     for i, el in enumerate(e for e in pixels if local(e.tag) == "Channel")]
+    if len(channel_names) != size["C"]:
+        channel_names = [f"channel{i}" for i in range(size["C"])]
+
+    def to_linear(coord):
+        idx = 0
+        for ax in reversed(plane_order):
+            idx = idx * size[ax] + coord[ax]
+        return idx
+
+    def from_linear(idx):
+        coord = {}
+        for ax in plane_order:
+            coord[ax] = idx % size[ax]
+            idx //= size[ax]
+        return coord
+
+    total_planes = size["Z"] * size["C"] * size["T"]
+    planes = {}  # (t, c) -> {z: (file_str, ifd)}
+    for td in (el for el in pixels if local(el.tag) == "TiffData"):
+        ta = td.attrib
+        uuid_el = next((el for el in td if local(el.tag) == "UUID"), None)
+        file_name = uuid_el.attrib.get("FileName") if uuid_el is not None else None
+        if not file_name:
+            raise ValueError(f"{companion_path.name}: a <TiffData> block has no "
+                             f"<UUID FileName=...> -- can't tell which file it refers to")
+        ifd = int(ta.get("IFD", 0))
+        # OME spec default: PlaneCount is 1 if IFD is given, otherwise "all
+        # planes in the file" -- for a companion file that's in practice one
+        # full Z stack.
+        plane_count = int(ta.get("PlaneCount", 1 if "IFD" in ta else size["Z"]))
+        start = to_linear({"Z": int(ta.get("FirstZ", 0)), "C": int(ta.get("FirstC", 0)),
+                           "T": int(ta.get("FirstT", 0))})
+        file_str = str(companion_path.parent / file_name)
+        for k in range(plane_count):
+            if start + k >= total_planes:
+                break
+            co = from_linear(start + k)
+            planes.setdefault((co["T"], co["C"]), {})[co["Z"]] = (file_str, ifd + k)
+
+    runs = {}
+    for key, zmap in planes.items():
+        key_runs = []
+        for z in sorted(zmap):
+            file_str, ifd = zmap[z]
+            if key_runs:
+                f0, ifd0, z0, n0 = key_runs[-1]
+                if f0 == file_str and z == z0 + n0 and ifd == ifd0 + n0:
+                    key_runs[-1] = (f0, ifd0, z0, n0 + 1)
+                    continue
+            key_runs.append((file_str, ifd, z, 1))
+        runs[key] = key_runs
+
+    return {
+        "name": images[0].attrib.get("Name", companion_path.parent.name),
+        "size": size, "dtype": dtype, "voxel_size_um": tuple(voxel),
+        "pixel_size_found": pixel_size_found, "ambiguous_unit": ambiguous_unit,
+        "channel_names": channel_names, "runs": runs,
+        "time_increment": a.get("TimeIncrement"), "time_unit": a.get("TimeIncrementUnit"),
+    }
+
+
+def _ome_run_files_complete(runs):
+    """True if every file referenced by `runs` exists, can be opened, and
+    already holds at least as many IFDs as these runs need -- used to avoid
+    picking up a timepoint whose TIFFs are still being written."""
+    import tifffile
+    needed = {}
+    for file_str, ifd, _z, n in runs:
+        needed[file_str] = max(needed.get(file_str, 0), ifd + n)
+    for file_str, n_ifds in needed.items():
+        try:
+            with tifffile.TiffFile(file_str) as tf:
+                if len(tf.pages) < n_ifds:
+                    return False
+        except Exception:
+            return False
+    return True
+
+
+def inspect_ome_companion(input_path, pixel_size_override=None):
+    """Returns (info, runs_by_view) for an experiment folder (all Position
+    folders as tiles) or a single Position folder (one tile).
+
+    runs_by_view: {(tile, t, c): [(file_str, first_ifd, z_start, n_planes), ...]}
+
+    info.n_t is the number of timepoints whose files are ALL present for
+    EVERY position/channel (so a still-running acquisition is converted up
+    to its latest complete timepoint, like the numbered-ND2 series path),
+    not the companion file's planned SizeT."""
+    input_path = Path(input_path)
+    if _is_ome_position_dir(input_path) and find_ome_companion_file(input_path):
+        position_dirs = [input_path]
+    else:
+        position_dirs = _ome_position_dirs(input_path)
+    if not position_dirs:
+        raise ValueError(f"'{input_path}' contains no 'Position <N>...' folders")
+
+    parsed = []
+    for pdir in position_dirs:
+        comp = find_ome_companion_file(pdir)
+        if comp is None:
+            # Deliberately an error rather than silently skipping this
+            # position: tile ids are assigned in position order, so dropping
+            # one would shift every later tile's id -- and in live-append
+            # mode, a position that only gets its companion file later would
+            # then silently renumber tiles between passes.
+            raise ValueError(f"'{pdir.name}' has no OME companion (.ome) file")
+        parsed.append((pdir, comp, _parse_ome_companion(comp)))
+
+    ref_dir, _ref_comp, ref = parsed[0]
+    for pdir, _comp, p in parsed[1:]:
+        for key, label in (("dtype", "pixel type"), ("channel_names", "channels")):
+            if p[key] != ref[key]:
+                raise ValueError(f"'{pdir.name}' and '{ref_dir.name}' differ in {label} "
+                                 f"({p[key]} vs {ref[key]}) -- they can't be tiles of one dataset")
+        for ax in "XYZC":
+            if p["size"][ax] != ref["size"][ax]:
+                raise ValueError(f"'{pdir.name}' and '{ref_dir.name}' differ in Size{ax} "
+                                 f"({p['size'][ax]} vs {ref['size'][ax]}) -- they can't be tiles "
+                                 f"of one dataset")
+        if not np.allclose(p["voxel_size_um"], ref["voxel_size_um"], rtol=1e-4):
+            raise ValueError(f"'{pdir.name}' and '{ref_dir.name}' differ in pixel size "
+                             f"({p['voxel_size_um']} vs {ref['voxel_size_um']})")
+
+    size = ref["size"]
+    n_c = size["C"]
+
+    # Timepoints available = every (channel) file present for EVERY position.
+    listings = {}
+    have = None
+    for tile, (pdir, _comp, p) in enumerate(parsed):
+        try:
+            present = set(os.listdir(pdir))
+        except OSError:
+            present = set()
+        listings[tile] = present
+        tile_have = set()
+        for t in range(p["size"]["T"]):
+            ok = True
+            for c in range(n_c):
+                runs = p["runs"].get((t, c))
+                if not runs or any(Path(f).name not in present for f, _i, _z, _n in runs):
+                    ok = False
+                    break
+            if ok:
+                tile_have.add(t)
+        have = tile_have if have is None else (have & tile_have)
+    have = have or set()
+
+    n_t, _gaps = _numbered_nd2_available_timepoints(have)
+    # The latest timepoint's files may exist but still be mid-write -- only
+    # count it once every one of its files actually holds all its planes.
+    while n_t > 0:
+        last = n_t - 1
+        if all(_ome_run_files_complete(p["runs"][(last, c)])
+               for _pdir, _comp, p in parsed for c in range(n_c)):
+            break
+        print(f"  [note] timepoint {last} is present but not completely written yet "
+              f"-- leaving it for a later pass", file=sys.stderr)
+        n_t = last
+        while n_t > 0 and (n_t - 1) not in have:
+            n_t -= 1
+    if n_t == 0:
+        raise ValueError(f"no complete timepoint found yet in '{input_path}' "
+                         f"(companion file lists {size['T']} planned timepoints)")
+    if n_t < size["T"]:
+        print(f"  [note] {n_t} of {size['T']} planned timepoints complete so far "
+              f"(acquisition still running, or stopped early)")
+
+    runs_by_view = {}
+    for tile, (_pdir, _comp, p) in enumerate(parsed):
+        for (t, c), runs in p["runs"].items():
+            if t < n_t:
+                runs_by_view[(tile, t, c)] = runs
+
+    voxel = ref["voxel_size_um"]
+    pixel_size_found = ref["pixel_size_found"]
+    if pixel_size_override is not None:
+        voxel = tuple(pixel_size_override)
+        pixel_size_found = True
+
+    info = DatasetInfo(n_t, n_c, size["Z"], size["Y"], size["X"], ref["dtype"],
+                       n_tiles=len(parsed), channel_names=list(ref["channel_names"]),
+                       tile_positions_um=None, voxel_size_um=voxel,
+                       n_scenes=len(parsed), n_mosaic=1,
+                       pixel_size_found=pixel_size_found,
+                       pixel_size_ambiguous_unit=ref["ambiguous_unit"] and pixel_size_override is None)
+    # Human-readable per-tile labels ("pos1", "pos2", ...), used for setup
+    # names -- positions aren't necessarily numbered contiguously.
+    info.tile_names = [f"pos{int(_OME_POSITION_DIR_RE.match(pdir.name).group(1))}"
+                       for pdir, _c, _p in parsed]
+    return info, runs_by_view
+
+
+def read_ome_companion_volume(runs, info, z_range=None, y_range=None, x_range=None):
+    """Return a (Z, Y, X) array for one (tile, timepoint, channel), given
+    its plane runs from inspect_ome_companion. Only the IFDs inside z_range
+    are actually read (not the whole stack then cropped), so a Z-cropped
+    conversion also reads proportionally less from disk."""
+    import tifffile
+    if not runs:
+        raise ValueError("no planes listed in the companion file for this view")
+    z0, z1 = z_range if z_range else (0, info.n_z)
+    out = None
+    filled = 0
+    for file_str, first_ifd, z_start, n in runs:
+        lo, hi = max(z0, z_start), min(z1, z_start + n)
+        if lo >= hi:
+            continue
+        with tifffile.TiffFile(file_str) as tf:
+            for z in range(lo, hi):
+                page = tf.pages[first_ifd + (z - z_start)].asarray()
+                if page.ndim != 2:
+                    page = np.squeeze(page)
+                if y_range:
+                    page = page[y_range[0]:y_range[1], :]
+                if x_range:
+                    page = page[:, x_range[0]:x_range[1]]
+                if out is None:
+                    out = np.empty((z1 - z0,) + page.shape, dtype=page.dtype)
+                out[z - z0] = page
+                filled += 1
+    if out is None or filled != (z1 - z0):
+        raise ValueError(f"companion file only covers {filled} of the {z1 - z0} requested Z planes "
+                         f"for this view")
+    return out
+
+
 def _compose_affine_to_sample(stages):
     """Compose the ordered list of {"matrix": 3x3, "translation": [x,y,z]}
     stages from a Luxendo per-timepoint json's "affine_to_sample" into one
@@ -1203,6 +1619,22 @@ def _task_numbered_nd2(job):
                       z_resample_factor=getattr(info, 'z_resample_factor', 1.0))
     return setup_id, t_out, setup_name, volume.shape, t_src
 
+
+
+def _task_ome_companion(job):
+    """Like _task_luxendo: every (tile, timepoint, channel) lives in its own
+    plain TIFF file(s), so nothing is opened per worker -- the view's plane
+    runs (file + IFDs, from its OME companion file) ride along in the job."""
+    (setup_id, _tile, _channel, t_src, t_out, info, z_range, y_range, x_range,
+     zarr_path_str, pyramid_levels, chunk_z, compressor_name, compressor_level,
+     downsample_xy_factor, setup_name, runs) = job
+    volume = read_ome_companion_volume(runs, info, z_range=z_range, y_range=y_range, x_range=x_range)
+    zarr_root = zarr.open_group(store=zarr.storage.LocalStore(zarr_path_str), mode="a", zarr_format=2)
+    write_view_array(zarr_root, setup_id, t_out, volume, info.voxel_size_um,
+                      pyramid_levels, chunk_z, compressor_name, compressor_level,
+                      downsample_xy_factor=downsample_xy_factor,
+                      z_resample_factor=getattr(info, 'z_resample_factor', 1.0))
+    return setup_id, t_out, setup_name, volume.shape, t_src
 
 # --------------------------------------------------------------------------
 # OME-Zarr (NGFF v0.4) writing
@@ -2792,9 +3224,52 @@ def parse_timepoint_selection(spec, total_t):
     return indices
 
 
+
+def bigstitcher_box_to_source_ranges(ranges, voxel_size_um, bigstitcher_downsample=1.0):
+    """Converts a BigStitcher bounding box ({'x': (min, max), 'y': ..., 'z':
+    ...}, any axis may be None) into source pixel/slice ranges for this file.
+
+    BigStitcher shows coordinates in the dataset's "world" units, which for
+    datasets written by this converter are one X pixel OF THAT DATASET in
+    every axis (see build_bdv_xml: calibration is normalized to the X pixel
+    size). So one world unit is vx * bigstitcher_downsample micrometers,
+    where bigstitcher_downsample is the XY downsampling the dataset viewed in
+    BigStitcher was converted with (1 if none). Isotropic resampling doesn't
+    change this -- it only changes how many Z slices there are, not what one
+    world unit means physically. Dividing by the SOURCE voxel size per axis
+    then gives source pixels/slices: x * u/vx, y * u/vy, z * u/vz.
+
+    Start is rounded down and end rounded up (BigStitcher's max is
+    inclusive, our end is exclusive), so the crop never loses a slice at
+    either edge. Assumes a single-tile dataset (or tile 0 at the origin):
+    for a tiled/stitched dataset, the box also includes each tile's offset."""
+    import math
+    vx, vy, vz = voxel_size_um
+    unit_um = vx * (bigstitcher_downsample or 1.0)
+    out = {}
+    for ax, v in (("x", vx), ("y", vy), ("z", vz)):
+        r = ranges.get(ax)
+        if not r:
+            out[ax] = None
+            continue
+        lo = max(0, int(math.floor(r[0] * unit_um / v)))
+        hi = int(math.ceil((r[1] + 1) * unit_um / v)) if r[1] == int(r[1]) else \
+             int(math.ceil(r[1] * unit_um / v))
+        out[ax] = (lo, max(hi, lo + 1))
+    return out
+
 def validate_roi_range(name, start, end, total):
     """Validate a (start, end) pixel range (end exclusive) against the full
     source extent along one axis."""
+    # An end beyond the real size (e.g. the "max" typed in from a different
+    # or already-resampled file) is trimmed to the real size with a note,
+    # rather than failing the whole conversion -- the intent ("up to the
+    # end") is unambiguous. A start that's out of range, or an empty range,
+    # is still an error, since there's no sensible guess for what was meant.
+    if end > total and 0 <= start < total:
+        print(f"  [note] --{name} end {end} is beyond this file's size ({total}) -- "
+              f"using {total} instead (i.e. up to the last one).")
+        end = total
     if start < 0 or end <= start or end > total:
         raise ValueError(f"--{name} {start} {end} is out of bounds for size {total} "
                           f"(valid: 0 <= start < end <= {total})")
@@ -2895,6 +3370,99 @@ def compute_output_paths(input_path, output_dir=None, subfolder=True, name_overr
     return base_dir / f"{stem}.ome.zarr", base_dir / f"{stem}.xml"
 
 
+
+# --------------------------------------------------------------------------
+# Splitting tiles into separate outputs (convert(..., split_tiles=True))
+# --------------------------------------------------------------------------
+class ConvertResult(tuple):
+    """What convert() returns: unpacks exactly like the plain
+    (zarr_path, xml_path) tuple it always returned, plus
+    .outputs -- every (zarr_path, xml_path) actually written (one pair
+    normally; one per tile for a split conversion) -- and .n_tiles (tiles
+    in the SOURCE dataset)."""
+    def __new__(cls, zarr_path, xml_path, n_tiles=1, outputs=None, manifest_path=None):
+        obj = super().__new__(cls, (zarr_path, xml_path))
+        obj.outputs = outputs if outputs is not None else [(zarr_path, xml_path)]
+        obj.n_tiles = n_tiles
+        obj.manifest_path = manifest_path
+        return obj
+
+
+def split_manifest_path(combined_xml_path):
+    """Where a split conversion's manifest lives, given the XML path a
+    COMBINED conversion of the same input would use (compute_output_paths):
+    <name>.tiles.json, right next to it."""
+    combined_xml_path = Path(combined_xml_path)
+    return combined_xml_path.with_name(f"{combined_xml_path.stem}.tiles.json")
+
+
+def _register_split_output(manifest_path, n_tiles, tile_index, label, zarr_path, xml_path):
+    """Record one tile's output in the manifest BEFORE its data is written,
+    so a stopped/crashed split conversion still leaves a record of every
+    output it started (for cleanup/resume)."""
+    import json
+    manifest_path = Path(manifest_path)
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    tiles = {t["index"]: t for t in data.get("tiles", [])}
+    tiles[tile_index] = {"index": tile_index, "label": label,
+                         "zarr": Path(zarr_path).name, "xml": Path(xml_path).name}
+    data.update({"n_tiles": n_tiles, "tiles": [tiles[k] for k in sorted(tiles)]})
+    data.setdefault("complete", False)
+    manifest_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def read_split_manifest(combined_xml_path):
+    """Returns (complete, [(zarr_path, xml_path), ...]) for a split
+    conversion whose combined XML would have been `combined_xml_path`, or
+    None if there's no manifest (i.e. it wasn't converted split)."""
+    import json
+    manifest_path = split_manifest_path(combined_xml_path)
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    base = manifest_path.parent
+    outputs = [(base / t["zarr"], base / t["xml"]) for t in data.get("tiles", [])]
+    return bool(data.get("complete")), outputs
+
+
+def _convert_split_tiles(**kwargs):
+    """convert(..., split_tiles=True): one convert(only_tile=k) call per
+    tile. Tile count isn't known until the first call has read the
+    metadata, so it's taken from that call's result."""
+    import json
+    stop_event = kwargs.get("stop_event")
+    results = []
+    k, n_tiles = 0, 1
+    while k < n_tiles:
+        if stop_event is not None and stop_event.is_set():
+            break
+        res = convert(only_tile=k, **kwargs)
+        n_tiles = res.n_tiles
+        results.append(res)
+        k += 1
+    if results:
+        manifest_path = results[0].manifest_path
+        stopped = stop_event is not None and stop_event.is_set()
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            data["complete"] = (not stopped) and len(results) == n_tiles
+            manifest_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        except (OSError, ValueError):
+            pass
+        print(f"Split conversion: wrote {len(results)} of {n_tiles} tile(s) as separate datasets"
+              f"{' (stopped early)' if stopped else ''}.")
+    if not results:
+        raise RuntimeError("split conversion stopped before any tile was converted")
+    first = results[0]
+    return ConvertResult(first[0], first[1], n_tiles=n_tiles,
+                          outputs=[(r[0], r[1]) for r in results],
+                          manifest_path=first.manifest_path)
+
+
 # --------------------------------------------------------------------------
 # Orchestration
 # --------------------------------------------------------------------------
@@ -2919,20 +3487,53 @@ def convert(input_path, output_dir=None, pyramid_levels=3, chunk_z=8,
             x_range_arg=None, y_range_arg=None, z_range_arg=None, interactive=True,
             workers=1, subfolder=True, stop_event=None, xml_only=False,
             flip_channel_spec=None, flip_tile_spec=None, append_mode=False,
-            downsample_xy_factor=1.0, isotropic=False, nd2_series=None, nd2_completion_marker=True):
+            downsample_xy_factor=1.0, isotropic=False, nd2_series=None, nd2_completion_marker=True,
+            split_tiles=False, only_tile=None, roi_units="pixels",
+            roi_bigstitcher_downsample=1.0):
+    """...(see module docstring for the supported inputs).
+
+    split_tiles: write every tile (CZI scene/mosaic tile, ND2 position,
+    Luxendo stack, OME-companion Position folder) as its OWN independent
+    .ome.zarr/.xml dataset instead of one combined multi-tile dataset. Each
+    output keeps its tile's physical stage position (where known) but can
+    no longer be registered/fused against the other tiles in BigStitcher.
+    Outputs land next to where the combined dataset would have gone, named
+    <name>_<tile label>, plus a small <name>.tiles.json manifest listing
+    them (used by the GUI to find every per-tile XML).
+
+    only_tile: internal -- convert just this one tile (0-based, in tile
+    order). split_tiles=True is implemented as one only_tile call per tile.
+
+    Returns a ConvertResult: unpacks like the old (zarr_path, xml_path)
+    tuple, plus .outputs (every (zarr, xml) written -- one pair normally,
+    one per tile when split) and .n_tiles."""
+    if split_tiles and only_tile is None:
+        if flip_tile_spec:
+            raise ValueError("--flip-tile can't be combined with splitting tiles into separate "
+                             "outputs (flipping co-locates tiles against each other)")
+        call_kwargs = dict(locals())
+        for k in ("split_tiles", "only_tile"):
+            call_kwargs.pop(k)
+        return _convert_split_tiles(**call_kwargs)
     input_path = Path(input_path)
     suffix = input_path.suffix.lower()
+    manifest_path = None
     is_luxendo = input_path.is_dir() and (
         _looks_like_luxendo_dir(input_path) or bool(_LUX_STACK_DIR_RE.match(input_path.name)))
 
     # A numbered-ND2-series folder can hold several series at once (each
     # its own growing dataset) -- nd2_series picks which one, required
     # unless there's only one, or none is ambiguous.
+    # An OME-XML companion dataset: an experiment folder of 'Position <N>...'
+    # folders (each one a tile), or a single such Position folder -- see
+    # inspect_ome_companion.
+    is_ome_companion = (not is_luxendo) and _looks_like_ome_companion_dir(input_path)
+
     is_numbered_nd2_series = False
     nd2_series_name = None
     nd2_files_by_time = None
     marker_missing_timepoints = set()
-    if not is_luxendo and input_path.is_dir():
+    if not is_luxendo and not is_ome_companion and input_path.is_dir():
         all_nd2_series = find_numbered_nd2_series(input_path)
         if all_nd2_series:
             is_numbered_nd2_series = True
@@ -2971,6 +3572,18 @@ def convert(input_path, output_dir=None, pyramid_levels=3, chunk_z=8,
         info, lux_setups = inspect_luxendo(raw_dir, pixel_size_override=pixel_size_override)
         read_volume = lambda s, t: read_luxendo_volume(
             s, t, z_range=z_range, y_range=y_range, x_range=x_range)
+    elif is_ome_companion:
+        print(f"Reading OME companion metadata from {input_path} ...")
+        info, companion_runs = inspect_ome_companion(input_path, pixel_size_override=pixel_size_override)
+
+        def _read_companion_view(s_, t_):
+            runs = companion_runs.get((s_['tile'], t_, s_['channel']))
+            if runs is None:
+                raise ValueError(f"no files listed in the companion file for tile {s_['tile']}, "
+                                 f"timepoint {t_}, channel {s_['channel']}")
+            return read_ome_companion_volume(runs, info, z_range=z_range, y_range=y_range,
+                                              x_range=x_range)
+        read_volume = _read_companion_view
     elif is_numbered_nd2_series:
         marker_dir = input_path.parent if nd2_completion_marker else None
         marker_digits = _nd2_time_digit_width(nd2_files_by_time)
@@ -3032,7 +3645,8 @@ def convert(input_path, output_dir=None, pyramid_levels=3, chunk_z=8,
             series, axes_order, info, t, s['channel'], z_range=z_range, y_range=y_range, x_range=x_range)
     elif input_path.is_dir():
         raise ValueError(
-            f"'{input_path}' is a directory but doesn't look like a Luxendo dataset or a "
+            f"'{input_path}' is a directory but doesn't look like a Luxendo dataset, an OME "
+            f"companion dataset ('Position <N>...' folders with a .ome file), or a "
             f"numbered-ND2-series folder (files named Time#####_<series>[_Seq####].nd2) -- "
             f"expected one of those, or a single .czi/.nd2/.tif/.tiff file.")
     else:
@@ -3049,6 +3663,18 @@ def convert(input_path, output_dir=None, pyramid_levels=3, chunk_z=8,
         print(f"Pixel size (x, y, z) in micrometers: {info.voxel_size_um[0]}  "
               f"{info.voxel_size_um[1]}  {info.voxel_size_um[2]}"
               f"{'  (from --pixel-size)' if pixel_size_override is not None else ''}")
+
+    if roi_units == "bigstitcher" and (x_range_arg or y_range_arg or z_range_arg):
+        # Converted HERE, while info.voxel_size_um is still the source file's
+        # own pixel size (before XY downsampling/isotropic resampling below
+        # rescale it), since crop ranges are always in source coordinates.
+        src = bigstitcher_box_to_source_ranges(
+            {"x": x_range_arg, "y": y_range_arg, "z": z_range_arg}, info.voxel_size_um,
+            roi_bigstitcher_downsample)
+        print(f"Crop given as a BigStitcher bounding box (X {x_range_arg}, Y {y_range_arg}, "
+              f"Z {z_range_arg}; dataset downsampled {roi_bigstitcher_downsample or 1:g}x) -> "
+              f"source pixels/slices X {src['x']}, Y {src['y']}, Z {src['z']}")
+        x_range_arg, y_range_arg, z_range_arg = src["x"], src["y"], src["z"]
 
     if downsample_xy_factor and downsample_xy_factor != 1.0:
         # Applied once, here, to the single source of truth that both the
@@ -3138,11 +3764,56 @@ def convert(input_path, output_dir=None, pyramid_levels=3, chunk_z=8,
         setup_id = 0
         for tile in range(info.n_tiles):
             for c in range(info.n_c):
+                tile_label = (info.tile_names[tile] if getattr(info, "tile_names", None)
+                              else f"tile{tile}")
                 setups.append({
                     "id": setup_id, "tile": tile, "channel": c,
-                    "name": f"tile{tile}_{info.channel_names[c]}",
+                    "name": f"{tile_label}_{info.channel_names[c]}",
                 })
                 setup_id += 1
+
+    n_tiles_total = len(set(s['tile'] for s in setups))
+    if only_tile is not None:
+        # One tile of a split conversion (see split_tiles): keep only that
+        # tile's setups, renumbered so the output looks like an ordinary
+        # single-tile dataset (tile 0, setup ids 0..n_c-1). The source tile
+        # index is kept separately as 'src_tile' -- readers must still read
+        # the ORIGINAL tile from the source file.
+        tile_ids = sorted(set(s['tile'] for s in setups))
+        if not 0 <= only_tile < len(tile_ids):
+            raise ValueError(f"only_tile={only_tile} out of range -- dataset has {len(tile_ids)} tile(s)")
+        src_tile = tile_ids[only_tile]
+        tile_setups = [dict(s) for s in setups if s['tile'] == src_tile]
+        if is_luxendo:
+            first = tile_setups[0]
+            tile_label = f"stack{first.get('stack', src_tile)}"
+            if sum(1 for s in setups if s.get('stack') == first.get('stack')
+                   and s['channel'] == first['channel']) > 1:
+                tile_label += f"_{first.get('objective', '')}"
+        elif getattr(info, "tile_names", None):
+            tile_label = info.tile_names[src_tile]
+        else:
+            tile_label = f"tile{src_tile}"
+        tile_label = _sanitize_stem(tile_label)
+        for i, s in enumerate(tile_setups):
+            s['src_tile'] = s['tile']
+            s['tile'] = 0
+            s['id'] = i
+        setups = tile_setups
+        if info.tile_positions_um and src_tile < len(info.tile_positions_um):
+            info.tile_positions_um = [info.tile_positions_um[src_tile]]
+        else:
+            info.tile_positions_um = None
+        info.tile_names = [tile_label]
+        info.n_tiles = 1
+        _orig_read_volume = read_volume
+        read_volume = lambda s, t: _orig_read_volume({**s, 'tile': s.get('src_tile', s['tile'])}, t)
+
+        manifest_path = split_manifest_path(xml_path)
+        zarr_path = zarr_path.with_name(f"{sanitized_stem}_{tile_label}.ome.zarr")
+        xml_path = xml_path.with_name(f"{sanitized_stem}_{tile_label}.xml")
+        _register_split_output(manifest_path, n_tiles_total, only_tile, tile_label, zarr_path, xml_path)
+        print(f"Tile {only_tile + 1}/{n_tiles_total} ('{tile_label}') -> {xml_path.name}")
 
     if flip_channel_spec:
         flip_ids = resolve_flip_ids(flip_channel_spec, dict(enumerate(info.channel_names)))
@@ -3189,7 +3860,7 @@ def convert(input_path, output_dir=None, pyramid_levels=3, chunk_z=8,
         print("Done (XML only -- no data was read or written).")
         print(f"  XML dataset:  {xml_path}")
         print(f"  Took {_format_duration(elapsed)}")
-        return zarr_path, xml_path
+        return ConvertResult(zarr_path, xml_path, n_tiles=n_tiles_total, manifest_path=manifest_path)
 
     print(f"Writing OME-Zarr to {zarr_path} ...")
     store = zarr.storage.LocalStore(str(zarr_path))
@@ -3277,7 +3948,8 @@ def convert(input_path, output_dir=None, pyramid_levels=3, chunk_z=8,
                     volume = read_volume(s, t_src)
                     write_view_array(zarr_root, s['id'], t_out, volume, info.voxel_size_um,
                                       pyramid_levels, chunk_z, compressor_name, compressor_level,
-                                      downsample_xy_factor=downsample_xy_factor)
+                                      downsample_xy_factor=downsample_xy_factor,
+                                      z_resample_factor=getattr(info, 'z_resample_factor', 1.0))
                 except Exception as exc:
                     done += 1
                     failed.append((s['id'], t_out, s['name'], t_src, str(exc)))
@@ -3328,9 +4000,21 @@ def convert(input_path, output_dir=None, pyramid_levels=3, chunk_z=8,
             # inside the task. So the setup dict (with its lux_files map)
             # rides along in the job tuple instead of living in worker state.
             jobs = [
-                (s['id'], s['tile'], s['channel'], t_src, t_out, info, z_range, y_range, x_range,
+                (s['id'], s.get('src_tile', s['tile']), s['channel'], t_src, t_out, info, z_range, y_range, x_range,
                  str(zarr_path), pyramid_levels, chunk_z, compressor_name, compressor_level,
                  downsample_xy_factor, s['name'], s)
+                for s in setups
+                for t_out, t_src in enumerate(timepoints_src)
+                if (s['id'], t_out) not in already_done_pairs
+            ]
+        elif is_ome_companion:
+            # Same idea as Luxendo -- every view is its own plain TIFF file(s);
+            # its plane runs from the companion file ride along in the job.
+            jobs = [
+                (s['id'], s.get('src_tile', s['tile']), s['channel'], t_src, t_out, info, z_range, y_range, x_range,
+                 str(zarr_path), pyramid_levels, chunk_z, compressor_name, compressor_level,
+                 downsample_xy_factor, s['name'],
+                 companion_runs.get((s.get('src_tile', s['tile']), t_src, s['channel'])))
                 for s in setups
                 for t_out, t_src in enumerate(timepoints_src)
                 if (s['id'], t_out) not in already_done_pairs
@@ -3341,7 +4025,7 @@ def convert(input_path, output_dir=None, pyramid_levels=3, chunk_z=8,
             # init per worker either. The file path for each timepoint rides
             # along in the job tuple instead.
             jobs = [
-                (s['id'], s['tile'], s['channel'], t_src, t_out, info, z_range, y_range, x_range,
+                (s['id'], s.get('src_tile', s['tile']), s['channel'], t_src, t_out, info, z_range, y_range, x_range,
                  str(zarr_path), pyramid_levels, chunk_z, compressor_name, compressor_level,
                  downsample_xy_factor, s['name'], nd2_files_by_time[t_src])
                 for s in setups
@@ -3351,7 +4035,7 @@ def convert(input_path, output_dir=None, pyramid_levels=3, chunk_z=8,
             ]
         else:
             jobs = [
-                (s['id'], s['tile'], s['channel'], t_src, t_out, info, z_range, y_range, x_range,
+                (s['id'], s.get('src_tile', s['tile']), s['channel'], t_src, t_out, info, z_range, y_range, x_range,
                  str(zarr_path), pyramid_levels, chunk_z, compressor_name, compressor_level,
                  downsample_xy_factor, s['name'])
                 for s in setups
@@ -3363,6 +4047,8 @@ def convert(input_path, output_dir=None, pyramid_levels=3, chunk_z=8,
             # Nothing to set up per worker -- every (setup, timepoint) is just
             # its own Cam_*.lux.h5 file, opened and closed directly in the task.
             init_fn, init_args, task_fn = _init_worker_noop, (), _task_luxendo
+        elif is_ome_companion:
+            init_fn, init_args, task_fn = _init_worker_noop, (), _task_ome_companion
         elif is_numbered_nd2_series:
             # Likewise -- every (setup, timepoint) opens and closes its own
             # .nd2 file directly in the task.
@@ -3466,7 +4152,7 @@ def convert(input_path, output_dir=None, pyramid_levels=3, chunk_z=8,
     print(f"  Took {_format_duration(elapsed)}")
     print("  Open the .xml directly in Fiji (drag & drop, or BigStitcher > "
           "Load/Save Multi-View Dataset) to continue with registration/fusion.")
-    return zarr_path, xml_path
+    return ConvertResult(zarr_path, xml_path, n_tiles=n_tiles_total, manifest_path=manifest_path)
 
 
 def parse_args():
@@ -3476,7 +4162,9 @@ def parse_args():
                     help="path to .czi file, .nd2 file, a single .tif/.tiff file, or a Luxendo "
                                   "dataset folder (the session root containing 'raw/', the "
                                   "'raw/' folder itself, or one 'stack_..._channel_..._obj_...' "
-                                  "subfolder). Not needed when using --modify-xml.")
+                                  "subfolder), or an OME companion experiment folder ('Position "
+                                  "<N>...' subfolders with a .ome file each) or one such Position "
+                                  "folder. Not needed when using --modify-xml.")
     p.add_argument("-o", "--output-dir", default=None,
                     help="directory to write <name>.ome.zarr and <name>.xml into "
                          "(default: same directory as input)")
@@ -3505,6 +4193,17 @@ def parse_args():
                          "Combines with --downsample-xy: e.g. --downsample-xy 2 --isotropic "
                          "downsamples X/Y by 2x first, then resamples Z to match that. "
                          "Needs 'scipy' (pip install scipy).")
+    p.add_argument("--roi-bigstitcher", type=float, default=None, metavar="DOWNSAMPLE",
+                    help="treat --x-range/--y-range/--z-range as a BigStitcher bounding box "
+                         "(read from the dataset written by this converter) instead of source "
+                         "pixels, and convert them per file using its own pixel size. The value "
+                         "is the XY downsampling that BigStitcher dataset was converted with "
+                         "(1 if none).")
+    p.add_argument("--split-tiles", action="store_true",
+                    help="write every tile (CZI scene/tile, ND2 position, Luxendo stack, OME "
+                         "companion 'Position N' folder) as its own separate .ome.zarr/.xml "
+                         "dataset instead of one combined multi-tile dataset. Tiles can then no "
+                         "longer be stitched against each other in BigStitcher.")
     p.add_argument("--nd2-series", default=None, metavar="NAME",
                     help="for a numbered-ND2-series folder (files named "
                          "Time#####_<series>[_Seq####].nd2) containing more than one series, "
@@ -3640,7 +4339,9 @@ def main():
         xml_only=args.xml_only, flip_channel_spec=args.flip_channel,
         flip_tile_spec=args.flip_tile, append_mode=args.append,
         downsample_xy_factor=args.downsample_xy,
-        isotropic=args.isotropic,
+        isotropic=args.isotropic, split_tiles=args.split_tiles,
+        roi_units="bigstitcher" if args.roi_bigstitcher is not None else "pixels",
+        roi_bigstitcher_downsample=args.roi_bigstitcher or 1.0,
         nd2_completion_marker=not args.nd2_no_completion_marker,
     )
 
