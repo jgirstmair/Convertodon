@@ -8,7 +8,7 @@ Keep these three files in the same folder:
 2. [omezarr_converter.py](https://gitlab.mn.tu-dresden.de/pol-microscopy-image-analysis/ome-zarrconverter-mastodon-auto-tracker/-/raw/main/omezarr_converter.py?ref_type=heads&inline=false): conversion engine, longest-track crop, command-line interface
 3. [mastodon_tracker.py](https://gitlab.mn.tu-dresden.de/pol-microscopy-image-analysis/ome-zarrconverter-mastodon-auto-tracker/-/raw/main/mastodon_tracker.py?ref_type=heads&inline=false): Fiji/Jython tracking script (only needed for tracking)
 
-[Recommended Fiji](https://datashare.tu-dresden.de/s/reTJNXw2XRTZ8Xk) (up to date and tested)
+[Recommended Fiji](https://doi.org/10.5281/zenodo.24560438) (up to date and tested)
 
 ---
 
