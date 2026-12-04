@@ -9,7 +9,9 @@ Keep these three files in the same folder:
 3. [mastodon_tracker.py](https://gitlab.mn.tu-dresden.de/pol-microscopy-image-analysis/ome-zarrconverter-mastodon-auto-tracker/-/raw/main/mastodon_tracker.py?ref_type=heads&inline=false): Fiji/Jython tracking script (only needed for tracking)
 
 [Recommended Fiji](https://doi.org/10.5281/zenodo.24560438) (up to date and tested)
-<img width="2958" height="528" alt="convertodon_logo2" src="https://github.com/user-attachments/assets/48edd020-e925-43cb-83f1-38b86528c373" />
+<img width="4436" height="736" alt="convertodon_logo" src="https://github.com/user-attachments/assets/140843b4-3076-4bca-aa2f-4728b57b1dab" />
+
+
 
 
 ---
